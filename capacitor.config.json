@@ -1,0 +1,15 @@
+{
+  "appId": "in.fastpos.app",
+  "appName": "FastPOS",
+  "webDir": "www",
+  "server": {
+    "url": "https://app.fastpos.in",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  }
+}

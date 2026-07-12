@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>FastPOS</title>
+  <style>
+    body { margin:0; height:100vh; display:grid; place-items:center; font-family:-apple-system,
+           BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#f5f1ea; color:#2a2320;
+           text-align:center; padding:24px; }
+    h1 { color:#b5471f; margin:0 0 8px; }
+    p { color:#6b625b; max-width:320px; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div>
+    <h1>FastPOS</h1>
+    <p>Can't reach the server. Check the internet connection on this device and try again.</p>
+  </div>
+</body>
+</html>
+<!--
+  This page is only ever seen if app.fastpos.in is unreachable.
+
+  The app does NOT bundle the POS: capacitor.config.json points the WebView
+  straight at https://app.fastpos.in. That's deliberate -- the POS is one
+  codebase, served from one place, and a fix we deploy today reaches every
+  tablet immediately with no app update and no Play Store review.
+
+  What the native shell adds is only what a browser genuinely cannot do:
+  open a TCP socket to a LAN printer (and later, read Swiggy/Zomato
+  notifications). Everything else stays web.
+-->

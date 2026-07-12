@@ -1,0 +1,9 @@
+# Capacitor / Android build output — all generated, never commit
+node_modules/
+android/
+ios/
+*.apk
+*.aab
+.DS_Store
+.gradle/
+local.properties
