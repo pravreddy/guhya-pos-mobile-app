@@ -149,6 +149,41 @@ p.write_text(x)
 print("   -> permissions + service + cleartext OK")
 PY
 
+# ---------------------------------------------------------------- 5b. app icon
+# Uses macOS's built-in `sips` — no ImageMagick, no npm tool, nothing to install.
+# Put a square logo at assets/icon.png and it becomes the launcher icon.
+ICON_SRC="assets/icon.png"
+if [ -f "$ICON_SRC" ]; then
+  say "Generating the app icon"
+  TMP="$(mktemp -d)"
+  # Shrink the mark to ~78% and pad it out to a square white tile, so the logo
+  # has breathing room and doesn't get clipped by a launcher's rounded mask.
+  sips -Z 800 "$ICON_SRC" --out "$TMP/mark.png" >/dev/null 2>&1
+  sips "$TMP/mark.png" --padToHeightWidth 1024 1024 --padColor FFFFFF \
+       --out "$TMP/base.png" >/dev/null 2>&1
+
+  for pair in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
+    set -- $pair
+    DIR="android/app/src/main/res/mipmap-$1"
+    mkdir -p "$DIR"
+    sips -z "$2" "$2" "$TMP/base.png" --out "$DIR/ic_launcher.png" >/dev/null 2>&1
+    cp "$DIR/ic_launcher.png" "$DIR/ic_launcher_round.png"
+    # adaptive-icon foreground is 108dp where the launcher icon is 48dp
+    FG=$(( $2 * 108 / 48 ))
+    sips -z "$FG" "$FG" "$TMP/base.png" --out "$DIR/ic_launcher_foreground.png" >/dev/null 2>&1
+  done
+  rm -rf "$TMP"
+
+  # Capacitor ships adaptive-icon XML pointing at its own foreground/background.
+  # Drop it so Android uses the bitmaps we just generated — fewer moving parts,
+  # and the icon looks the same on every launcher.
+  rm -rf android/app/src/main/res/mipmap-anydpi-v26
+  echo "   -> launcher icon set from $ICON_SRC"
+else
+  warn "No assets/icon.png — keeping the default Capacitor icon."
+  warn "To use the FastPOS logo:  mkdir -p assets && cp ../fastpos-website/logo-mark.png assets/icon.png"
+fi
+
 # ---------------------------------------------------------------- 6. build
 say "Building a debug APK (first build downloads Gradle - be patient)"
 cd android
