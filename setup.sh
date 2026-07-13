@@ -36,7 +36,70 @@ else
   npx cap sync android
 fi
 
-# ---------------------------------------------------------------- 3. our native code
+# ---------------------------------------------------------------- 3. kotlin
+# Capacitor's Android template is JAVA-only -- it does NOT apply the Kotlin
+# Gradle plugin. Without this step Gradle silently IGNORES our .kt files, the
+# build still says "BUILD SUCCESSFUL", and the app then crashes on launch with
+# ClassNotFoundException because MainActivity was never compiled. Nasty, because
+# nothing warns you.
+say "Adding Kotlin support to the Gradle build"
+python3 - <<'PY'
+import pathlib, re
+
+KOTLIN = "1.9.24"
+
+# NOTE: Groovy single-quoted strings need no escaping, which keeps the Python
+# replacement strings clean. (Double quotes here would need backslashes, and
+# re.sub would happily write those backslashes straight into build.gradle --
+# which is exactly the bug this comment exists to stop coming back.)
+
+# --- project-level build.gradle: put the Kotlin plugin on the classpath ---
+p = pathlib.Path("android/build.gradle")
+x = p.read_text()
+if "kotlin-gradle-plugin" not in x:
+    x = re.sub(r"(dependencies\s*\{)",
+               r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:" + KOTLIN + r"'",
+               x, count=1)
+    p.write_text(x)
+    print("   -> android/build.gradle: kotlin plugin on classpath")
+else:
+    print("   -> android/build.gradle: already has kotlin")
+
+# --- app-level build.gradle: apply the plugin, stdlib, jvmTarget ---
+p = pathlib.Path("android/app/build.gradle")
+x = p.read_text()
+changed = False
+
+if "kotlin-android" not in x:
+    x = re.sub(r"(apply plugin: 'com\.android\.application')",
+               r"\1\napply plugin: 'kotlin-android'", x, count=1)
+    changed = True
+
+if "jvmTarget" not in x:
+    # Match whatever Java version Capacitor's template compiles against, or
+    # Kotlin and Java disagree and the build fails.
+    m = re.search(r"VERSION_(\d+)", x)
+    jvm = m.group(1) if m else "17"
+    x = re.sub(r"(compileOptions\s*\{[^}]*\})",
+               r"\1\n    kotlinOptions {\n        jvmTarget = '" + jvm + r"'\n    }",
+               x, count=1, flags=re.S)
+    changed = True
+
+if "kotlin-stdlib" not in x:
+    x = re.sub(r"(dependencies\s*\{)",
+               r"\1\n    implementation 'org.jetbrains.kotlin:kotlin-stdlib:" + KOTLIN + r"'"
+               r"\n    implementation 'androidx.core:core-ktx:1.13.1'",
+               x, count=1)
+    changed = True
+
+if changed:
+    p.write_text(x)
+    print("   -> android/app/build.gradle: kotlin-android + stdlib + jvmTarget")
+else:
+    print("   -> android/app/build.gradle: already set up")
+PY
+
+# ---------------------------------------------------------------- 4. our native code
 say "Installing the print agent (Kotlin)"
 mkdir -p "$PKG_DIR"
 cp native/PrintAgentService.kt  "$PKG_DIR/"
@@ -46,7 +109,7 @@ cp native/MainActivity.kt       "$PKG_DIR/"
 rm -f "$PKG_DIR/MainActivity.java"
 echo "   -> $PKG_DIR"
 
-# ---------------------------------------------------------------- 4. manifest
+# ---------------------------------------------------------------- 5. manifest
 say "Patching AndroidManifest.xml"
 python3 - "$MANIFEST" <<'PY'
 import sys, re, pathlib
@@ -86,10 +149,22 @@ p.write_text(x)
 print("   -> permissions + service + cleartext OK")
 PY
 
-# ---------------------------------------------------------------- 5. build
+# ---------------------------------------------------------------- 6. build
 say "Building a debug APK (first build downloads Gradle - be patient)"
 cd android
 ./gradlew assembleDebug
+
+# Prove MainActivity actually got COMPILED. If the Kotlin plugin were missing,
+# Gradle would quietly skip the .kt files, still report success, and the app
+# would crash on launch. Better to fail loudly here than on the tablet.
+if ! find app/build/tmp/kotlin-classes -name 'MainActivity.class' 2>/dev/null | grep -q .; then
+  if ! unzip -l app/build/outputs/apk/debug/app-debug.apk 2>/dev/null | grep -q 'MainActivity'; then
+    warn "MainActivity was NOT compiled into the APK - the app would crash on launch."
+    warn "The Kotlin plugin probably isn't applied. Check android/app/build.gradle."
+    exit 1
+  fi
+fi
+echo "   -> MainActivity compiled OK"
 
 APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 say "Done"
