@@ -142,27 +142,71 @@ class PrintAgentService : Service() {
         }
     }
 
-    /** Open a socket to the printer, write the bytes, tell the server what happened. */
+    /**
+     * Send one ticket, by whichever transport this device is set up for, and
+     * tell the server what happened.
+     *
+     * TWO WORLDS, ONE PAYLOAD. A proper network printer is a socket on the LAN.
+     * The cheap 58mm printers most cafes own have no network at all and hang off
+     * the tablet's USB port through an OTG cable. The bytes are identical -- the
+     * server builds them and neither knows nor cares how they got to paper.
+     */
     private fun handle(server: String, key: String, job: JSONObject) {
         val id = job.optInt("id")
         val ip = job.optString("ip")
         val port = job.optInt("port", 9100)
-        val name = job.optString("printer", ip)
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // THREE TRANSPORTS, ONE PAYLOAD. The server builds identical ESC/POS
+        // bytes either way; only the last hop differs. "auto" follows the
+        // ticket -- a job with an IP is a network printer -- and falls back to
+        // whatever local printer this device is set up with when it has none.
+        val transport = prefs.getString("transport", "auto") ?: "auto"
+        val local = if (transport == "auto") prefs.getString("local", "usb") ?: "usb"
+                    else transport
+        val useLan = transport == "lan" || (transport == "auto" && ip.isNotBlank())
+        val name = when {
+            useLan -> job.optString("printer", ip)
+            local == "bt" -> "the Bluetooth printer"
+            else -> "the USB printer"
+        }
         var ok = false
         var err = ""
         try {
             setStatus("Printing to $name...")
             val bytes = Base64.decode(job.optString("payload"), Base64.DEFAULT)
-            Socket().use { s ->
-                s.connect(InetSocketAddress(ip, port), 6000)
-                s.soTimeout = 6000
-                val out: OutputStream = s.getOutputStream()
-                out.write(bytes)
-                out.flush()
-                // Give the printer a moment to consume the buffer before we hang
-                // up; some cheap thermal printers drop the tail if you close on
-                // top of the last byte.
-                Thread.sleep(250)
+            if (!useLan && local == "bt") {
+                val dev = BtPrinter.find(this, prefs.getString("bt_mac", null))
+                    ?: throw IllegalStateException(
+                        "No paired Bluetooth printer. Pair it in Android's " +
+                        "Bluetooth settings first."
+                    )
+                BtPrinter.write(
+                    this, dev, bytes,
+                    prefs.getInt("bt_chunk", 256),
+                    prefs.getInt("bt_pause_ms", 30).toLong()
+                )
+            } else if (!useLan) {
+                val dev = UsbPrinter.find(
+                    this,
+                    prefs.getInt("usb_vid", 0).takeIf { it != 0 },
+                    prefs.getInt("usb_pid", 0).takeIf { it != 0 }
+                ) ?: throw IllegalStateException(
+                    "No USB printer found. Check the OTG cable and that the " +
+                    "printer is switched on."
+                )
+                UsbPrinter.write(this, dev, bytes)
+            } else {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, port), 6000)
+                    s.soTimeout = 6000
+                    val out: OutputStream = s.getOutputStream()
+                    out.write(bytes)
+                    out.flush()
+                    // Give the printer a moment to consume the buffer before we
+                    // hang up; some cheap thermal printers drop the tail if you
+                    // close on top of the last byte.
+                    Thread.sleep(250)
+                }
             }
             ok = true
             printedCount++
@@ -170,7 +214,7 @@ class PrintAgentService : Service() {
         } catch (e: Exception) {
             err = (e.message ?: e.javaClass.simpleName).take(180)
             setStatus("$name failed: $err")
-            Log.w(TAG, "print to $ip:$port failed", e)
+            Log.w(TAG, "print failed (lan=$useLan local=$local ip=$ip)", e)
         }
         try { reportDone(server, key, id, ok, err) } catch (e: Exception) {
             Log.w(TAG, "could not report job $id", e)

@@ -105,6 +105,8 @@ mkdir -p "$PKG_DIR"
 cp native/PrintAgentService.kt  "$PKG_DIR/"
 cp native/FastPosPrintPlugin.kt "$PKG_DIR/"
 cp native/MainActivity.kt       "$PKG_DIR/"
+cp native/UsbPrinter.kt         "$PKG_DIR/"
+cp native/BtPrinter.kt          "$PKG_DIR/"
 # Capacitor scaffolds MainActivity.java; ours is the Kotlin one, so drop the stub.
 rm -f "$PKG_DIR/MainActivity.java"
 echo "   -> $PKG_DIR"
