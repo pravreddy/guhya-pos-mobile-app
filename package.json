@@ -2,19 +2,22 @@
   "name": "fastpos-mobile",
   "version": "1.0.0",
   "private": true,
-  "description": "FastPOS mobile shell (Android + iOS). Wraps the existing web POS and adds the things a browser cannot do: silent LAN printing, and (later) aggregator order capture.",
+  "description": "FastPOS mobile shell (Android). Wraps the web POS at app.fastpos.in and adds what a browser cannot do: silent printing to LAN, USB and Bluetooth printers.",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "sync": "cap sync",
     "android": "cap open android",
-    "ios": "cap open ios",
     "run:android": "cap run android",
-    "apk": "cd android && ./gradlew assembleDebug && echo '\\nAPK: android/app/build/outputs/apk/debug/app-debug.apk'"
+    "apk": "./setup.sh",
+    "release": "./setup.sh release"
   },
   "dependencies": {
-    "@capacitor/android": "^6.1.2",
-    "@capacitor/core": "^6.1.2"
+    "@capacitor/android": "8.6.3",
+    "@capacitor/core": "8.6.3"
   },
   "devDependencies": {
-    "@capacitor/cli": "^6.1.2"
+    "@capacitor/cli": "8.6.3"
   }
 }

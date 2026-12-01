@@ -1,0 +1,42 @@
+// FastPOS additions to android/app/build.gradle.
+//
+// setup.sh copies this file to android/app/ and applies it at the END of the
+// generated build.gradle, so whatever is set here wins. Edit THIS file -- the
+// android/ folder is generated and thrown away.
+//
+// Nothing secret lives here. The signing key and its password come from the
+// environment: GitHub Actions secrets in CI, or ~/.fastpos-android/release.env
+// on a computer (see release/make-upload-key.sh).
+
+def env = System.getenv()
+
+android {
+    defaultConfig {
+        // Every upload to Google Play needs a higher versionCode than the last.
+        // setup.sh works it out from the clock (minutes since 2026), so two
+        // builds can never go backwards -- in CI or on a laptop.
+        if (env.FASTPOS_VERSION_CODE) versionCode = env.FASTPOS_VERSION_CODE.toInteger()
+        if (env.FASTPOS_VERSION_NAME) versionName = env.FASTPOS_VERSION_NAME
+    }
+    signingConfigs {
+        release {
+            if (env.FASTPOS_KEYSTORE) {
+                storeFile = file(env.FASTPOS_KEYSTORE)
+                storePassword = env.FASTPOS_KEYSTORE_PASSWORD
+                keyAlias = env.FASTPOS_KEY_ALIAS ?: 'upload'
+                keyPassword = env.FASTPOS_KEY_PASSWORD ?: env.FASTPOS_KEYSTORE_PASSWORD
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (env.FASTPOS_KEYSTORE) signingConfig = signingConfigs.release
+        }
+    }
+}
+
+// Our native code is Kotlin. Compile it for the same Java as Capacitor (21),
+// or Gradle refuses to mix the two.
+kotlin {
+    jvmToolchain(21)
+}

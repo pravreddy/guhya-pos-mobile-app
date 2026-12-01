@@ -38,5 +38,8 @@ class MainActivity : BridgeActivity() {
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 9001)
         }
+
+        // This tablet was printing before the app closed? Carry on printing.
+        PrintAgentService.resumeIfEnabled(this)
     }
 }

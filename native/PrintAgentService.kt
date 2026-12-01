@@ -6,10 +6,12 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Base64
 import android.util.Log
+import androidx.core.app.ServiceCompat
 import org.json.JSONObject
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -39,6 +41,10 @@ import java.net.URL
  * moment the screen sleeps, and a kitchen ticket that arrives 40 minutes late
  * because the tablet dozed off is worse than no ticket. The persistent
  * notification is the price of staying alive, and it doubles as a status light.
+ *
+ * Its TYPE is connectedDevice: what it keeps alive is the link to the printers.
+ * (Not dataSync -- from Android 15 a dataSync service is stopped after six
+ * hours a day, and a restaurant is open longer than that.)
  */
 class PrintAgentService : Service() {
 
@@ -53,13 +59,29 @@ class PrintAgentService : Service() {
         @Volatile var printedCount = 0
 
         fun start(ctx: Context) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("enabled", true).apply()
             val i = Intent(ctx, PrintAgentService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
             else ctx.startService(i)
         }
 
         fun stop(ctx: Context) {
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("enabled", false).apply()
             ctx.stopService(Intent(ctx, PrintAgentService::class.java))
+        }
+
+        /**
+         * Called when the app opens. If the owner switched "Print from this
+         * device" on, printing comes back by itself after a restart, an update
+         * or Android closing the app -- nobody has to find the button again.
+         */
+        fun resumeIfEnabled(ctx: Context) {
+            val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (running || !prefs.getBoolean("enabled", false)) return
+            if ((prefs.getString("key", "") ?: "").isBlank()) return
+            try { start(ctx) } catch (e: Exception) { Log.w(TAG, "resume failed: ${e.message}") }
         }
     }
 
@@ -75,7 +97,20 @@ class PrintAgentService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (alive) return START_STICKY
-        startForeground(NOTIF_ID, notification("Waiting for tickets"))
+        try {
+            ServiceCompat.startForeground(
+                this, NOTIF_ID, notification("Waiting for tickets"),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+            )
+        } catch (e: Exception) {
+            // Android refuses a foreground start from the background (say, a
+            // sticky restart while the app is closed). Stop cleanly instead of
+            // crashing; the app starts us again the moment it is opened.
+            Log.w(TAG, "could not start in the foreground: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         alive = true
         running = true
         worker = Thread { loop() }.also { it.isDaemon = true; it.start() }

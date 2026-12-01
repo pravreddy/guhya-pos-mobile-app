@@ -24,10 +24,30 @@ tablet immediately, with **no app update and no Play Store review**.
 
 ---
 
-## Build it
+## Release to Google Play — the short version
 
-**Prerequisites:** Node 20+, Android Studio (with the SDK), `ANDROID_HOME` set.
-You already have all three.
+GitHub builds the app; nothing needs installing on a laptop.
+
+0. Once: `mkdir -p .github/workflows && git mv release/android.yml .github/workflows/android.yml`
+   (the GitHub build; it ships in `release/` because tools may not write into `.github/`).
+1. Once: `./release/make-upload-key.sh` (makes the signing key, puts it in GitHub Secrets).
+2. `git push` → **Actions → Android app → Artifacts** has the signed `.aab`.
+3. Upload it in Play Console → Internal testing. Every answer the Play forms ask
+   for, the listing text, icon, feature graphic and screenshots are in
+   **[store/PLAY-STORE.md](store/PLAY-STORE.md)**.
+4. Next versions: bump `version` in `package.json`, `git tag v1.0.1 && git push --tags`.
+   With `PLAY_SERVICE_ACCOUNT_JSON` in Secrets it goes to Internal testing by itself.
+
+Targets **Android 16 (API 36)**, which Google Play requires since 31 Aug 2026
+(Capacitor 8). `versionCode` is minutes since 2026, so it always goes up.
+
+---
+
+## Build it on a Mac (only to test on a tablet)
+
+**Prerequisites:** Node 22+, JDK 21, Android Studio Otter (2025.2.1) or newer
+with the SDK, `ANDROID_HOME` set. (`./setup.sh release` makes the Play build
+the same way, using `~/.fastpos-android/release.env`.)
 
 ```bash
 cd ~/Projects/github/guhya-pos-mobile-app
@@ -103,7 +123,13 @@ Once it's on you get:
 | File | What it is |
 |---|---|
 | `capacitor.config.json` | Points the WebView at `app.fastpos.in` |
-| `native/PrintAgentService.kt` | The agent: poll → socket → ESC/POS → confirm |
+| `native/PrintAgentService.kt` | The agent: poll → LAN socket / USB / Bluetooth → confirm |
+| `native/UsbPrinter.kt`, `native/BtPrinter.kt` | USB (OTG) and Bluetooth (SPP) printers |
+| `native/fastpos.gradle` | Kotlin, version numbers, release signing (applied to the generated build) |
+| `native/res/` | The launcher icon at every density |
+| `release/make-upload-key.sh` | One-time: the Play upload key + GitHub Secrets |
+| `.github/workflows/android.yml` | Builds (and uploads) the app on GitHub |
+| `store/` | Play listing: text, answers, icon, feature graphic, screenshots |
 | `native/FastPosPrintPlugin.kt` | Bridge so the web app can enable / probe / status |
 | `native/MainActivity.kt` | Registers the plugin; asks for camera + notifications |
 | `setup.sh` | Generates `android/`, installs the above, patches the manifest |
@@ -121,7 +147,7 @@ Same folder, same web app:
 
 ```bash
 npx cap add ios
-npm run ios          # opens Xcode
+npx cap open ios     # opens Xcode (needs npm i @capacitor/ios@8.6.3)
 ```
 
 Needs Xcode (free, Mac App Store, ~10 GB), and an Apple Developer account
@@ -148,7 +174,10 @@ walking through it. **Android is the platform that matters.**
 - **Camera permission is requested on launch.** Without it, **attendance photos and
   the menu photo-import silently break inside the app** — two features that work
   perfectly in Chrome. An easy trap.
-- **`usesCleartextTraffic` is on.** The POS itself stays HTTPS-only; this is purely
-  so the socket can reach a plain-TCP printer on `192.168.x.x`.
+- **No `usesCleartextTraffic`.** A raw socket to a printer on `192.168.x.x` isn't
+  "cleartext traffic" to Android, so the app stays HTTPS-only.
+- **The print service is type `connectedDevice`**, not `dataSync`: from Android 15
+  a dataSync service is stopped after 6 hours a day. Play Console asks for a short
+  declaration and a screen-recording for it (store/PLAY-STORE.md).
 - **Only enable the agent on ONE device.** Two tablets both polling would race for
   the same job and you'd get double tickets.

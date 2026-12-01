@@ -1,0 +1,117 @@
+# Builds the FastPOS Android app on GitHub — nothing to install on a laptop.
+#
+#   push to main      -> builds it (a signed .aab once the key is in Secrets,
+#                        otherwise a debug .apk), so a broken build shows at once
+#   push a tag v1.2.3 -> the same, and uploads it to Google Play
+#                        (Internal testing) once PLAY_SERVICE_ACCOUNT_JSON is set
+#   Run workflow      -> by hand from the Actions tab, same choices
+#
+# The file to download is under the run's "Artifacts". Secrets it uses
+# (Settings -> Secrets and variables -> Actions), all made by
+# release/make-upload-key.sh:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS
+# and, later, for automatic uploads: PLAY_SERVICE_ACCOUNT_JSON
+name: Android app
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to Google Play (Internal testing)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      HAS_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Version
+        id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then NAME="${GITHUB_REF#refs/tags/v}"
+          else NAME="$(node -p 'require("./package.json").version')"; fi
+          CODE=$(( ($(date -u +%s) - 1767225600) / 60 ))     # minutes since 2026: always goes up
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "FASTPOS_VERSION_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "FASTPOS_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+
+      - name: Build the signed bundle for Google Play
+        if: env.HAS_KEY == 'true'
+        env:
+          KEY_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          FASTPOS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FASTPOS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          echo "$KEY_B64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          export FASTPOS_KEYSTORE="$RUNNER_TEMP/upload.jks"
+          ./setup.sh release
+          mkdir -p out
+          cp android/app/build/outputs/bundle/release/app-release.aab "out/fastpos-${{ steps.v.outputs.name }}-${{ steps.v.outputs.code }}.aab"
+          rm -f "$RUNNER_TEMP/upload.jks"
+
+      - name: Build a debug APK (no signing key in Secrets yet)
+        if: env.HAS_KEY != 'true'
+        run: |
+          echo "::notice::No signing key in Secrets yet — building a debug APK only. Run release/make-upload-key.sh once."
+          ./setup.sh
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk "out/fastpos-${{ steps.v.outputs.name }}-${{ steps.v.outputs.code }}-debug.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastpos-android-${{ steps.v.outputs.name }}-${{ steps.v.outputs.code }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload to Google Play (Internal testing)
+        if: env.HAS_KEY == 'true' && env.HAS_PLAY == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.upload)
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: in.fastpos.app
+          releaseFiles: out/*.aab
+          releaseName: ${{ steps.v.outputs.name }} (${{ steps.v.outputs.code }})
+          track: internal
+          status: completed
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### FastPOS Android ${{ steps.v.outputs.name }} (code ${{ steps.v.outputs.code }})"
+            if [ "$HAS_KEY" = true ]; then echo "Signed .aab for Google Play — download it under **Artifacts** below."
+            else echo "Debug .apk only — add the signing key to Secrets for a Play build (release/make-upload-key.sh)."; fi
+            if [ "$HAS_PLAY" != true ]; then echo "Automatic upload is off: upload the .aab in Play Console → Test and release → Internal testing."; fi
+          } >> "$GITHUB_STEP_SUMMARY"

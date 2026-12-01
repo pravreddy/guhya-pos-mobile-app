@@ -1,214 +1,217 @@
 #!/usr/bin/env bash
 #
-# One-shot setup for the FastPOS Android app.
+# Build the FastPOS Android app.
 #
-#   ./setup.sh          -> install deps, generate android/, install our Kotlin,
-#                          patch the manifest, build a debug APK
+#   ./setup.sh            -> a DEBUG APK, to sideload on a tablet for testing
+#   ./setup.sh release    -> a SIGNED .aab for Google Play
 #
-# Re-runnable: it re-applies the native files after any `npx cap add android`.
+# Normally you never run the release build yourself: GitHub Actions runs it on
+# every version tag (.github/workflows/android.yml). It works the same here.
+#
+# Needs: Node 22+, JDK 21, the Android SDK (ANDROID_HOME). GitHub's runners have
+# all three. Re-runnable: it re-applies everything in native/ to android/.
 set -euo pipefail
 
+MODE="${1:-debug}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 PKG_DIR="android/app/src/main/java/in/fastpos/app"
 MANIFEST="android/app/src/main/AndroidManifest.xml"
+KOTLIN="2.2.20"            # the Kotlin Capacitor 8 documents
 
-say() { printf "\n\033[1;32m==> %s\033[0m\n" "$1"; }
+say()  { printf "\n\033[1;32m==> %s\033[0m\n" "$1"; }
 warn() { printf "\033[1;33m!! %s\033[0m\n" "$1"; }
+die()  { printf "\033[1;31mXX %s\033[0m\n" "$1"; exit 1; }
+
+case "$MODE" in debug|release) ;; *) die "Usage: ./setup.sh [release]";; esac
 
 # ---------------------------------------------------------------- checks
-command -v node >/dev/null || { echo "Node.js not found. brew install node"; exit 1; }
+command -v node >/dev/null || die "Node.js not found (needs 22 or newer)."
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+[ "$NODE_MAJOR" -ge 22 ] || die "Node $NODE_MAJOR found — Capacitor 8 needs Node 22 or newer."
+command -v python3 >/dev/null || die "python3 not found (used to patch the Gradle files)."
 if [ -z "${ANDROID_HOME:-}" ] && [ -z "${ANDROID_SDK_ROOT:-}" ]; then
-  warn "ANDROID_HOME is not set. Android Studio must be installed and ~/.zshrc sourced."
+  warn "ANDROID_HOME is not set — Gradle may not find the Android SDK."
 fi
+
+if [ "$MODE" = release ]; then
+  # On a computer, the key made by release/make-upload-key.sh lives here.
+  if [ -z "${FASTPOS_KEYSTORE:-}" ] && [ -f "$HOME/.fastpos-android/release.env" ]; then
+    # shellcheck disable=SC1091
+    . "$HOME/.fastpos-android/release.env"
+  fi
+  [ -n "${FASTPOS_KEYSTORE:-}" ] || die "No signing key. Run release/make-upload-key.sh once (or set FASTPOS_KEYSTORE)."
+  [ -f "$FASTPOS_KEYSTORE" ] || die "Signing key not found at $FASTPOS_KEYSTORE"
+  [ -n "${FASTPOS_KEYSTORE_PASSWORD:-}" ] || die "FASTPOS_KEYSTORE_PASSWORD is not set."
+  export FASTPOS_KEYSTORE FASTPOS_KEYSTORE_PASSWORD
+  export FASTPOS_KEY_ALIAS="${FASTPOS_KEY_ALIAS:-upload}"
+  export FASTPOS_KEY_PASSWORD="${FASTPOS_KEY_PASSWORD:-$FASTPOS_KEYSTORE_PASSWORD}"
+fi
+
+# Google Play refuses an upload whose versionCode isn't higher than the last.
+# Minutes since 1 Jan 2026 always goes up, on any machine.
+if [ -z "${FASTPOS_VERSION_CODE:-}" ]; then
+  FASTPOS_VERSION_CODE=$(( ($(date -u +%s) - 1767225600) / 60 ))
+fi
+FASTPOS_VERSION_NAME="${FASTPOS_VERSION_NAME:-$(node -p 'require("./package.json").version')}"
+export FASTPOS_VERSION_CODE FASTPOS_VERSION_NAME
+echo "Version $FASTPOS_VERSION_NAME (code $FASTPOS_VERSION_CODE), $MODE build"
 
 # ---------------------------------------------------------------- 1. deps
 say "Installing Capacitor"
-npm install
+if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
 # ---------------------------------------------------------------- 2. android project
+if [ -d android ] && ! grep -q "targetSdkVersion = 36" android/variables.gradle 2>/dev/null; then
+  die "android/ was made by an older Capacitor. Move it away (mv android android.old) and run again."
+fi
 if [ ! -d android ]; then
   say "Generating the Android project"
   npx cap add android
 else
   say "android/ already exists - syncing"
-  npx cap sync android
 fi
+npx cap sync android
 
-# ---------------------------------------------------------------- 3. kotlin
-# Capacitor's Android template is JAVA-only -- it does NOT apply the Kotlin
-# Gradle plugin. Without this step Gradle silently IGNORES our .kt files, the
-# build still says "BUILD SUCCESSFUL", and the app then crashes on launch with
-# ClassNotFoundException because MainActivity was never compiled. Nasty, because
-# nothing warns you.
-say "Adding Kotlin support to the Gradle build"
-python3 - <<'PY'
-import pathlib, re
+# ---------------------------------------------------------------- 3. gradle: kotlin + our settings
+# Capacitor's Android template is JAVA-only. Without the Kotlin plugin Gradle
+# silently IGNORES our .kt files, says "BUILD SUCCESSFUL", and the app crashes
+# on launch with ClassNotFoundException. The checks at the end catch that.
+say "Adding Kotlin and FastPOS settings to the Gradle build"
+cp native/fastpos.gradle android/app/fastpos.gradle
+python3 - "$KOTLIN" <<'PY'
+import pathlib, re, sys
+KOTLIN = sys.argv[1]
 
-KOTLIN = "1.9.24"
-
-# NOTE: Groovy single-quoted strings need no escaping, which keeps the Python
-# replacement strings clean. (Double quotes here would need backslashes, and
-# re.sub would happily write those backslashes straight into build.gradle --
-# which is exactly the bug this comment exists to stop coming back.)
-
-# --- project-level build.gradle: put the Kotlin plugin on the classpath ---
 p = pathlib.Path("android/build.gradle")
 x = p.read_text()
 if "kotlin-gradle-plugin" not in x:
-    x = re.sub(r"(dependencies\s*\{)",
-               r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:" + KOTLIN + r"'",
+    x = re.sub(r"(classpath 'com\.android\.tools\.build:gradle:[^']+')",
+               r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:" + KOTLIN + "'",
                x, count=1)
+    assert "kotlin-gradle-plugin" in x, "could not find the Android Gradle plugin line"
     p.write_text(x)
-    print("   -> android/build.gradle: kotlin plugin on classpath")
-else:
-    print("   -> android/build.gradle: already has kotlin")
 
-# --- app-level build.gradle: apply the plugin, stdlib, jvmTarget ---
 p = pathlib.Path("android/app/build.gradle")
 x = p.read_text()
-changed = False
-
 if "kotlin-android" not in x:
-    x = re.sub(r"(apply plugin: 'com\.android\.application')",
-               r"\1\napply plugin: 'kotlin-android'", x, count=1)
-    changed = True
+    x = x.replace("apply plugin: 'com.android.application'",
+                  "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
+    assert "kotlin-android" in x, "could not find apply plugin: 'com.android.application'"
+if "fastpos.gradle" not in x:
+    x = x.rstrip() + "\n\n// FastPOS: Kotlin, versions, release signing (native/fastpos.gradle)\napply from: 'fastpos.gradle'\n"
+p.write_text(x)
 
-if "jvmTarget" not in x:
-    # Match whatever Java version Capacitor's template compiles against, or
-    # Kotlin and Java disagree and the build fails.
-    m = re.search(r"VERSION_(\d+)", x)
-    jvm = m.group(1) if m else "17"
-    x = re.sub(r"(compileOptions\s*\{[^}]*\})",
-               r"\1\n    kotlinOptions {\n        jvmTarget = '" + jvm + r"'\n    }",
-               x, count=1, flags=re.S)
-    changed = True
-
-if "kotlin-stdlib" not in x:
-    x = re.sub(r"(dependencies\s*\{)",
-               r"\1\n    implementation 'org.jetbrains.kotlin:kotlin-stdlib:" + KOTLIN + r"'"
-               r"\n    implementation 'androidx.core:core-ktx:1.13.1'",
-               x, count=1)
-    changed = True
-
-if changed:
-    p.write_text(x)
-    print("   -> android/app/build.gradle: kotlin-android + stdlib + jvmTarget")
-else:
-    print("   -> android/app/build.gradle: already set up")
+p = pathlib.Path("android/gradle.properties")
+x = p.read_text()
+if "org.gradle.jvmargs=-Xmx1536m" in x:
+    x = x.replace("org.gradle.jvmargs=-Xmx1536m", "org.gradle.jvmargs=-Xmx3g")
+p.write_text(x)
+print("   -> kotlin plugin, apply from fastpos.gradle")
 PY
 
 # ---------------------------------------------------------------- 4. our native code
 say "Installing the print agent (Kotlin)"
 mkdir -p "$PKG_DIR"
-cp native/PrintAgentService.kt  "$PKG_DIR/"
-cp native/FastPosPrintPlugin.kt "$PKG_DIR/"
-cp native/MainActivity.kt       "$PKG_DIR/"
-cp native/UsbPrinter.kt         "$PKG_DIR/"
-cp native/BtPrinter.kt          "$PKG_DIR/"
-# Capacitor scaffolds MainActivity.java; ours is the Kotlin one, so drop the stub.
+cp native/PrintAgentService.kt native/FastPosPrintPlugin.kt native/MainActivity.kt \
+   native/UsbPrinter.kt native/BtPrinter.kt "$PKG_DIR/"
+# Capacitor scaffolds MainActivity.java; ours is the Kotlin one. (Java can't even
+# compile it: "in" — as in in.fastpos.app — is a Java keyword.)
 rm -f "$PKG_DIR/MainActivity.java"
 echo "   -> $PKG_DIR"
 
 # ---------------------------------------------------------------- 5. manifest
 say "Patching AndroidManifest.xml"
 python3 - "$MANIFEST" <<'PY'
-import sys, re, pathlib
+import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 x = p.read_text()
 
-PERMS = [
-    'android.permission.INTERNET',
-    'android.permission.CAMERA',                     # attendance photos + menu import
-    'android.permission.FOREGROUND_SERVICE',
-    'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
-    'android.permission.POST_NOTIFICATIONS',
-    'android.permission.ACCESS_NETWORK_STATE',
-    'android.permission.WAKE_LOCK',
-]
-for perm in PERMS:
-    if perm not in x:
-        x = x.replace('</manifest>', f'    <uses-permission android:name="{perm}" />\n</manifest>')
+# Older setup.sh runs left these behind; they are wrong for Android 15+.
+x = x.replace('    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n', '')
+x = re.sub(r'\n\s*android:usesCleartextTraffic="true"', '', x)
+x = x.replace('android:foregroundServiceType="dataSync"', 'android:foregroundServiceType="connectedDevice"')
 
-# The print agent runs as a foreground service so Android doesn't kill it when
-# the tablet screen sleeps. A kitchen ticket that arrives 40 minutes late is
-# worse than no ticket at all.
+PERMS = [
+    ('android.permission.INTERNET', ''),
+    ('android.permission.CAMERA', ''),                    # attendance photos + menu import
+    ('android.permission.FOREGROUND_SERVICE', ''),
+    ('android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE', ''),
+    ('android.permission.CHANGE_NETWORK_STATE', ''),      # what Android 14 asks of a connectedDevice service
+    ('android.permission.POST_NOTIFICATIONS', ''),
+    ('android.permission.ACCESS_NETWORK_STATE', ''),
+    ('android.permission.WAKE_LOCK', ''),
+    ('android.permission.BLUETOOTH_CONNECT', ''),         # Bluetooth printers, Android 12+
+    ('android.permission.BLUETOOTH', ' android:maxSdkVersion="30"'),
+    ('android.permission.BLUETOOTH_ADMIN', ' android:maxSdkVersion="30"'),
+]
+for perm, extra in PERMS:
+    if f'"{perm}"' not in x:
+        x = x.replace('</manifest>', f'    <uses-permission android:name="{perm}"{extra} />\n</manifest>')
+
+# The camera, Bluetooth and USB are all optional: without these lines Google
+# Play would hide the app from any tablet or POS terminal that lacks one.
+for feat in ('android.hardware.camera', 'android.hardware.camera.autofocus',
+             'android.hardware.bluetooth', 'android.hardware.usb.host'):
+    if f'"{feat}"' not in x:
+        x = x.replace('</manifest>', f'    <uses-feature android:name="{feat}" android:required="false" />\n</manifest>')
+
+# The print agent: a foreground service so Android doesn't kill it when the
+# screen sleeps. Type connectedDevice -- it keeps the link to the printers.
 if 'PrintAgentService' not in x:
     svc = ('        <service\n'
            '            android:name=".PrintAgentService"\n'
            '            android:exported="false"\n'
-           '            android:foregroundServiceType="dataSync" />\n')
+           '            android:foregroundServiceType="connectedDevice" />\n')
     x = x.replace('    </application>', svc + '    </application>')
 
-# The POS is on our own HTTPS domain, but the PRINTERS are plain TCP on the LAN.
-# usesCleartextTraffic lets the socket out; it does not weaken the WebView, which
-# stays HTTPS-only.
-if 'usesCleartextTraffic' not in x:
-    x = re.sub(r'(<application\b)', r'\1\n        android:usesCleartextTraffic="true"', x, count=1)
-
 p.write_text(x)
-print("   -> permissions + service + cleartext OK")
+print("   -> permissions, optional hardware, print service")
 PY
 
 # ---------------------------------------------------------------- 5b. app icon
-# Uses macOS's built-in `sips` — no ImageMagick, no npm tool, nothing to install.
-# Put a square logo at assets/icon.png and it becomes the launcher icon.
-ICON_SRC="assets/icon.png"
-if [ -f "$ICON_SRC" ]; then
-  say "Generating the app icon"
-  TMP="$(mktemp -d)"
-  # Shrink the mark to ~78% and pad it out to a square white tile, so the logo
-  # has breathing room and doesn't get clipped by a launcher's rounded mask.
-  sips -Z 800 "$ICON_SRC" --out "$TMP/mark.png" >/dev/null 2>&1
-  sips "$TMP/mark.png" --padToHeightWidth 1024 1024 --padColor FFFFFF \
-       --out "$TMP/base.png" >/dev/null 2>&1
-
-  for pair in "mdpi 48" "hdpi 72" "xhdpi 96" "xxhdpi 144" "xxxhdpi 192"; do
-    set -- $pair
-    DIR="android/app/src/main/res/mipmap-$1"
-    mkdir -p "$DIR"
-    sips -z "$2" "$2" "$TMP/base.png" --out "$DIR/ic_launcher.png" >/dev/null 2>&1
-    cp "$DIR/ic_launcher.png" "$DIR/ic_launcher_round.png"
-    # adaptive-icon foreground is 108dp where the launcher icon is 48dp
-    FG=$(( $2 * 108 / 48 ))
-    sips -z "$FG" "$FG" "$TMP/base.png" --out "$DIR/ic_launcher_foreground.png" >/dev/null 2>&1
-  done
-  rm -rf "$TMP"
-
-  # Capacitor ships adaptive-icon XML pointing at its own foreground/background.
-  # Drop it so Android uses the bitmaps we just generated — fewer moving parts,
-  # and the icon looks the same on every launcher.
-  rm -rf android/app/src/main/res/mipmap-anydpi-v26
-  echo "   -> launcher icon set from $ICON_SRC"
-else
-  warn "No assets/icon.png — keeping the default Capacitor icon."
-  warn "To use the FastPOS logo:  mkdir -p assets && cp ../fastpos-website/logo-mark.png assets/icon.png"
-fi
+# The FastPOS mark, drawn at every density (native/res, made once from the
+# website logo). Adaptive icon: mark on a white background.
+say "Installing the app icon"
+cp -R native/res/. android/app/src/main/res/
+echo "   -> launcher icons"
 
 # ---------------------------------------------------------------- 6. build
-say "Building a debug APK (first build downloads Gradle - be patient)"
 cd android
-./gradlew assembleDebug
-
-# Prove MainActivity actually got COMPILED. If the Kotlin plugin were missing,
-# Gradle would quietly skip the .kt files, still report success, and the app
-# would crash on launch. Better to fail loudly here than on the tablet.
-if ! find app/build/tmp/kotlin-classes -name 'MainActivity.class' 2>/dev/null | grep -q .; then
-  if ! unzip -l app/build/outputs/apk/debug/app-debug.apk 2>/dev/null | grep -q 'MainActivity'; then
-    warn "MainActivity was NOT compiled into the APK - the app would crash on launch."
-    warn "The Kotlin plugin probably isn't applied. Check android/app/build.gradle."
-    exit 1
-  fi
+if [ "$MODE" = release ]; then
+  say "Building the signed app bundle (.aab) for Google Play"
+  ./gradlew --no-daemon bundleRelease
+  OUT="$ROOT/android/app/build/outputs/bundle/release/app-release.aab"
+else
+  say "Building a debug APK (first build downloads Gradle - be patient)"
+  ./gradlew --no-daemon assembleDebug
+  OUT="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 fi
-echo "   -> MainActivity compiled OK"
+cd "$ROOT"
+[ -f "$OUT" ] || die "Build finished but $OUT is missing."
 
-APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
-say "Done"
-echo "APK: $APK"
-echo
-echo "Install on a plugged-in tablet (USB debugging on):"
-echo "    adb install -r \"$APK\""
-echo
-echo "Or open the project in Android Studio:"
-echo "    npm run android"
+# Prove our Kotlin was COMPILED into it. If the Kotlin plugin were missing,
+# Gradle would skip the .kt files, still report success, and the app would
+# crash on launch. Better to fail loudly here than on a tablet.
+for cls in MainActivity PrintAgentService FastPosPrintPlugin UsbPrinter BtPrinter; do
+  if ! unzip -p "$OUT" '*.dex' 2>/dev/null | LC_ALL=C grep -aq "Lin/fastpos/app/$cls;"; then
+    die "$cls is NOT in $(basename "$OUT") — the app would crash. Is the Kotlin plugin applied?"
+  fi
+done
+echo "   -> our Kotlin classes are in the build"
+
+if [ "$MODE" = release ]; then
+  # An unsigned bundle is useless to Google Play — check before anyone uploads it.
+  keytool -printcert -jarfile "$OUT" 2>/dev/null | grep -q "SHA256:" \
+    || die "The .aab is not signed. Check the FASTPOS_KEYSTORE settings."
+  say "Done — ready for Google Play"
+  echo "AAB: $OUT"
+  echo "Version $FASTPOS_VERSION_NAME (code $FASTPOS_VERSION_CODE)"
+else
+  say "Done"
+  echo "APK: $OUT"
+  echo
+  echo "Install on a plugged-in tablet (USB debugging on):"
+  echo "    adb install -r \"$OUT\""
+fi

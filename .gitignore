@@ -7,3 +7,7 @@ ios/
 .DS_Store
 .gradle/
 local.properties
+*.jks
+*.keystore
+release.env
+play-service-account*.json
